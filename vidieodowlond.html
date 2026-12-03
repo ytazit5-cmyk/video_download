@@ -1,0 +1,815 @@
+from flask import Flask, request, jsonify, send_file, render_template_string, Response
+import yt_dlp
+import os
+import uuid
+import time
+import threading
+
+app = Flask(__name__)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DOWNLOAD_DIR = os.path.join(BASE_DIR, "downloads")
+os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+
+def cleanup_old_files():
+    while True:
+        now = time.time()
+        try:
+            for fname in os.listdir(DOWNLOAD_DIR):
+                fpath = os.path.join(DOWNLOAD_DIR, fname)
+                if os.path.isfile(fpath) and (now - os.path.getmtime(fpath)) > 900:
+                    os.remove(fpath)
+        except Exception:
+            pass
+        time.sleep(600)
+
+threading.Thread(target=cleanup_old_files, daemon=True).start()
+
+LOGO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" width="120" height="120">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="redGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ef4444"/>
+      <stop offset="100%" stop-color="#b91c1c"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="224" height="224" rx="44" fill="url(#bgGrad)" stroke="#475569" stroke-width="6"/>
+  <text x="120" y="64" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-weight="900" font-size="24" fill="#f8fafc">
+    Video <tspan fill="#ef4444" font-size="28">D</tspan>ownload
+  </text>
+  <rect x="52" y="96" width="136" height="106" rx="18" fill="#0b0f17" stroke="#94a3b8" stroke-width="5"/>
+  <path d="M108 78 H132 V114 H146 L120 142 L94 114 H108 Z" fill="url(#redGrad)" stroke="#fca5a5" stroke-width="2"/>
+  <text x="120" y="186" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-weight="900" font-size="38" letter-spacing="2" fill="#f8fafc">VD</text>
+</svg>"""
+
+HTML_UI = """
+<!DOCTYPE html>
+<html lang="ar" dir="rtl" id="htmlRoot">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Video Download • ALFY STUDIO</title>
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
+  <link rel="manifest" href="/manifest.json" />
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
+    body { margin: 0; background: #060912; color: #f8fafc; display: flex; flex-direction: column; align-items: center; min-height: 100vh; padding: 12px; }
+
+    .svg-icon { width: 16px; height: 16px; stroke: currentColor; stroke-width: 2.2; fill: none; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+    .svg-icon-lg { width: 20px; height: 20px; stroke: currentColor; stroke-width: 2.2; fill: none; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+
+    /* Splash Screen */
+    .splash-screen { position: fixed; inset: 0; background: radial-gradient(circle at top, #1e293b, #050810); z-index: 10000; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 24px; transition: opacity 0.4s ease; }
+    .splash-logo { animation: floatLogo 2.2s ease-in-out infinite; filter: drop-shadow(0 12px 28px rgba(239,68,68,0.45)); }
+    @keyframes floatLogo { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-7px); } }
+    .company-tag { margin-top: 12px; font-size: 13px; letter-spacing: 3px; color: #facc15; font-weight: 900; text-transform: uppercase; }
+    .enter-btn { margin-top: 28px; padding: 14px 36px; border-radius: 999px; border: none; background: linear-gradient(135deg, #ef4444, #dc2626); color: #fff; font-size: 15px; font-weight: 900; cursor: pointer; box-shadow: 0 10px 25px rgba(239,68,68,0.45); display: inline-flex; align-items: center; gap: 10px; }
+
+    .container { width: 100%; max-width: 530px; background: #111827; border: 1px solid #1f2937; border-radius: 24px; padding: 16px; box-shadow: 0 20px 50px rgba(0,0,0,0.65); }
+    .header-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; border-bottom: 1px solid #1f2937; padding-bottom: 10px; gap: 8px; }
+    .header-brand { display: flex; align-items: center; gap: 10px; }
+    .header-brand svg { width: 44px; height: 44px; }
+    .header-brand h1 { margin: 0; font-size: 18px; font-weight: 900; color: #fff; }
+    .header-brand h1 span { color: #ef4444; }
+    .header-brand small { display: block; font-size: 10px; color: #facc15; font-weight: 800; letter-spacing: 1.5px; }
+
+    .header-controls { display: flex; align-items: center; gap: 6px; }
+    .lang-select { background: #090d16; color: #f8fafc; border: 1px solid #334155; border-radius: 10px; padding: 6px 8px; font-size: 11px; font-weight: 800; outline: none; cursor: pointer; }
+    .mode-badge { font-size: 11px; background: #1e293b; color: #facc15; padding: 6px 10px; border-radius: 10px; font-weight: 800; border: 1px solid #334155; display: inline-flex; align-items: center; gap: 5px; }
+
+    /* Navigation Tabs */
+    .tabs { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; background: #090d16; padding: 5px; border-radius: 14px; margin-bottom: 12px; }
+    .tab-btn { padding: 9px 6px; border: none; border-radius: 10px; background: transparent; color: #94a3b8; font-weight: 800; font-size: 12px; cursor: pointer; transition: 0.2s; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+    .tab-btn.active { background: #1e293b; color: #fff; box-shadow: 0 4px 12px rgba(0,0,0,0.3); }
+
+    .quota-bar { display: flex; justify-content: space-between; align-items: center; background: #090d16; border: 1px solid #1e293b; border-radius: 14px; padding: 9px 12px; margin-bottom: 10px; }
+    .quota-count { font-size: 12px; font-weight: 800; color: #4ade80; display: inline-flex; align-items: center; gap: 6px; }
+    .supported-sites { font-size: 10px; color: #94a3b8; font-weight: 700; letter-spacing: 0.5px; }
+
+    .rules-hint { display: flex; justify-content: space-between; font-size: 10px; color: #cbd5e1; background: #1e293b; padding: 8px 10px; border-radius: 10px; margin-bottom: 10px; gap: 6px; }
+    .rules-hint span { display: inline-flex; align-items: center; gap: 4px; }
+
+    .input-box { display: flex; gap: 6px; margin-bottom: 10px; }
+    input { flex: 1; padding: 12px; border-radius: 12px; border: 1px solid #334155; background: #090d16; color: #fff; font-size: 13px; outline: none; }
+    input:focus { border-color: #ef4444; }
+    button.paste-btn { padding: 0 12px; border-radius: 12px; border: 1px solid #334155; background: #1e293b; color: #e2e8f0; font-weight: 700; cursor: pointer; font-size: 12px; display: inline-flex; align-items: center; gap: 5px; }
+    button.search-btn { padding: 0 16px; border-radius: 12px; border: none; background: linear-gradient(135deg, #ef4444, #f97316); color: #fff; font-weight: 900; cursor: pointer; font-size: 13px; display: inline-flex; align-items: center; gap: 6px; }
+
+    .ad-slot { background: #090d16; border: 1px dashed #334155; border-radius: 12px; padding: 9px; text-align: center; font-size: 11px; color: #64748b; margin-bottom: 10px; }
+
+    /* Search Results */
+    .search-results { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
+    .sr-item { display: flex; gap: 10px; background: #090d16; border: 1px solid #1e293b; border-radius: 12px; padding: 8px; align-items: center; cursor: pointer; transition: border-color 0.2s; }
+    .sr-item:hover { border-color: #ef4444; }
+    .sr-item img { width: 88px; height: 54px; border-radius: 8px; object-fit: cover; }
+    .sr-info { flex: 1; overflow: hidden; }
+    .sr-title { font-size: 12px; font-weight: 800; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    .sr-meta { font-size: 10px; color: #facc15; margin-top: 4px; display: flex; align-items: center; gap: 8px; }
+
+    /* Result Card */
+    .card { display: none; background: #090d16; border-radius: 18px; padding: 13px; border: 1px solid #1e293b; }
+    .thumb-wrap { position: relative; margin-bottom: 10px; }
+    .thumb { width: 100%; border-radius: 12px; max-height: 200px; object-fit: cover; display: block; }
+    .duration-tag { position: absolute; bottom: 8px; left: 8px; background: rgba(0,0,0,0.85); color: #fff; font-size: 11px; font-weight: 800; padding: 3px 8px; border-radius: 6px; }
+    .thumb-dl-btn { position: absolute; top: 8px; right: 8px; background: rgba(15,23,42,0.9); color: #facc15; border: 1px solid #334155; font-size: 10px; font-weight: 800; padding: 6px 10px; border-radius: 8px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
+    .meta-channel { font-size: 11px; color: #facc15; font-weight: 700; margin-bottom: 4px; display: flex; align-items: center; gap: 5px; }
+    .title { font-size: 14px; font-weight: 800; margin-bottom: 10px; line-height: 1.4; }
+
+    .quality-section-title { font-size: 11px; color: #94a3b8; font-weight: 800; margin: 10px 0 6px; }
+    .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+    .dl-btn { padding: 11px 8px; border-radius: 12px; border: none; font-weight: 800; font-size: 12px; cursor: pointer; color: #fff; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; }
+    .dl-btn-row { display: inline-flex; align-items: center; gap: 6px; }
+    .dl-btn small { font-size: 10px; opacity: 0.85; font-weight: 600; }
+    .mp4-fhd { background: linear-gradient(135deg, #15803d, #16a34a); }
+    .mp4-hd { background: linear-gradient(135deg, #0369a1, #0284c7); }
+    .mp4-sd { background: linear-gradient(135deg, #4338ca, #4f46e5); }
+    .mp3 { background: linear-gradient(135deg, #be123c, #e11d48); }
+    .ringtone { background: linear-gradient(135deg, #b45309, #d97706); grid-column: span 2; }
+
+    /* Clip Cutter */
+    .clip-box { background: #111827; border: 1px solid #334155; border-radius: 12px; padding: 10px; margin-top: 10px; }
+    .clip-header { display: flex; justify-content: space-between; align-items: center; font-size: 11px; font-weight: 800; color: #38bdf8; margin-bottom: 8px; }
+    .clip-header span { display: inline-flex; align-items: center; gap: 5px; }
+    .clip-inputs { display: grid; grid-template-columns: 1fr 1fr auto; gap: 6px; align-items: center; }
+    .clip-inputs input { padding: 8px; font-size: 12px; text-align: center; }
+    .clip-btn { background: #0284c7; color: #fff; border: none; border-radius: 10px; padding: 9px 12px; font-size: 11px; font-weight: 900; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
+
+    .status { text-align: center; font-size: 12px; color: #facc15; margin: 8px 0; font-weight: 700; }
+
+    /* History */
+    .history-list { display: flex; flex-direction: column; gap: 8px; }
+    .hist-item { display: flex; gap: 10px; background: #090d16; border: 1px solid #1e293b; border-radius: 12px; padding: 8px; align-items: center; }
+    .hist-item img { width: 70px; height: 50px; border-radius: 8px; object-fit: cover; }
+    .hist-info { flex: 1; overflow: hidden; }
+    .hist-title { font-size: 12px; font-weight: 800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .hist-sub { font-size: 10px; color: #94a3b8; margin-top: 2px; }
+    .hist-rebtn { background: #1e293b; color: #4ade80; border: 1px solid #334155; border-radius: 8px; padding: 6px 10px; font-size: 11px; font-weight: 800; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; }
+
+    /* Ad Modal */
+    .ad-modal { display: none; position: fixed; inset: 0; background: rgba(2,6,23,0.95); z-index: 9999; align-items: center; justify-content: center; padding: 20px; }
+    .ad-box { background: #1e293b; border: 2px solid #ef4444; border-radius: 22px; padding: 22px; max-width: 360px; width: 100%; text-align: center; }
+    .step-badge { display: inline-block; background: #ef4444; color: #fff; font-size: 11px; font-weight: 900; padding: 4px 12px; border-radius: 999px; margin-bottom: 8px; }
+    .timer-num { font-size: 38px; font-weight: 900; color: #4ade80; margin: 10px 0; }
+    .claim-btn { width: 100%; padding: 12px; border-radius: 12px; border: none; font-weight: 900; font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+  </style>
+</head>
+<body>
+
+  <!-- Splash Screen -->
+  <div class="splash-screen" id="splashScreen">
+    <div class="splash-logo">""" + LOGO_SVG + """</div>
+    <h2 style="margin:14px 0 4px; font-size:26px; font-weight:900;">Video <span style="color:#ef4444;">D</span>ownload</h2>
+    <div class="company-tag">ALFY STUDIO</div>
+    <button class="enter-btn" onclick="enterApp()">
+      <span id="t_enterBtn">الدخول إلى التطبيق</span>
+      <svg class="svg-icon-lg" viewBox="0 0 24 24"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
+    </button>
+  </div>
+
+  <div class="container">
+    <div class="header-top">
+      <div class="header-brand">
+        """ + LOGO_SVG + """
+        <div>
+          <h1>Video <span>D</span>ownload</h1>
+          <small>BY ALFY STUDIO</small>
+        </div>
+      </div>
+      <div class="header-controls">
+        <select class="lang-select" id="langSelect" onchange="changeLanguage(this.value)">
+          <option value="ar">العربية (AR)</option>
+          <option value="en">English (EN)</option>
+          <option value="fr">Français (FR)</option>
+          <option value="es">Español (ES)</option>
+          <option value="pt">Português (PT)</option>
+          <option value="zh">中文 (ZH)</option>
+          <option value="ko">한국어 (KO)</option>
+          <option value="ja">日本語 (JA)</option>
+          <option value="ru">Русский (RU)</option>
+          <option value="de">Deutsch (DE)</option>
+          <option value="it">Italiano (IT)</option>
+          <option value="tr">Türkçe (TR)</option>
+          <option value="hi">हिन्दी (HI)</option>
+          <option value="id">Bahasa (ID)</option>
+          <option value="ur">اردو (UR)</option>
+        </select>
+        <span class="mode-badge" id="sourceBadge">
+          <svg class="svg-icon" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+          <span id="t_modeLink">وضع الرابط</span>
+        </span>
+      </div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab-btn active" id="tabMainBtn" onclick="switchTab('main')">
+        <svg class="svg-icon" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        <span id="t_tabLink">رابط / مشاركة</span>
+      </button>
+      <button class="tab-btn" id="tabSearchBtn" onclick="switchTab('search')">
+        <svg class="svg-icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <span id="t_tabSearch">بحث يوتيوب</span>
+      </button>
+      <button class="tab-btn" id="tabHistBtn" onclick="switchTab('history')">
+        <svg class="svg-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+        <span><span id="t_tabHist">السجل</span> (<span id="histCount">0</span>)</span>
+      </button>
+    </div>
+
+    <div class="quota-bar">
+      <div class="quota-count">
+        <svg class="svg-icon" viewBox="0 0 24 24"><polyline points="20 12 20 22 4 22 4 12"/><rect x="2" y="7" width="20" height="5"/><line x1="12" y1="22" x2="12" y2="7"/><path d="M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7z"/><path d="M12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/></svg>
+        <span><span id="t_freeLabel">محاولات مجانية:</span> <span id="freeCount">0</span></span>
+      </div>
+      <div class="supported-sites">YouTube • TikTok • IG • FB • X</div>
+    </div>
+
+    <div class="rules-hint">
+      <span>
+        <svg class="svg-icon" viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
+        <span id="t_ruleShare">مشاركة: 2 إعلانات = +2 مجاناً</span>
+      </span>
+      <span>
+        <svg class="svg-icon" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+        <span id="t_ruleLink">رابط / بحث: 1 إعلان = +1 مجاناً</span>
+      </span>
+    </div>
+
+    <!-- Section 1: Link / Share -->
+    <div id="mainSection">
+      <div class="input-box">
+        <input type="text" id="urlInput" placeholder="الصق رابط الفيديو أو شاركه من تطبيق آخر..." oninput="setManualMode()" />
+        <button class="paste-btn" onclick="pasteFromClipboard()">
+          <svg class="svg-icon" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          <span id="t_pasteBtn">لصق</span>
+        </button>
+        <button class="search-btn" onclick="fetchInfo(false)">
+          <span id="t_fetchBtn">جلب</span>
+        </button>
+      </div>
+
+      <div class="ad-slot" id="t_adBanner">
+        <a href="https://asiafilm.org/4/2e73134825853d3588e816a5a3ddcd37" target="_blank" style="color:#facc15; text-decoration:none; font-weight:800;">
+          ⚡ Sponsored • Adsterra Official Partner
+        </a>
+      </div>
+      <div class="status" id="statusText"></div>
+
+      <div class="card" id="resultCard">
+        <div class="thumb-wrap">
+          <img id="thumbImg" class="thumb" src="" />
+          <span class="duration-tag" id="durationTag">00:00</span>
+          <button class="thumb-dl-btn" onclick="downloadThumbnail()">
+            <svg class="svg-icon" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+            <span id="t_saveThumb">حفظ الصورة</span>
+          </button>
+        </div>
+        <div class="meta-channel" id="channelName"></div>
+        <div id="videoTitle" class="title"></div>
+
+        <div class="quality-section-title" id="t_chooseQuality">اختر الجودة للتحميل الفوري:</div>
+        <div class="btns">
+          <button class="dl-btn mp4-fhd" onclick="handleDownloadClick('1080')">
+            <span class="dl-btn-row">
+              <svg class="svg-icon" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/></svg>
+              <span>1080p Full HD</span>
+            </span>
+            <small id="t_q1080">أعلى وضوح</small>
+          </button>
+          <button class="dl-btn mp4-hd" onclick="handleDownloadClick('720')">
+            <span class="dl-btn-row">
+              <svg class="svg-icon" viewBox="0 0 24 24"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
+              <span>720p HD</span>
+            </span>
+            <small id="t_q720">جودة متوازنة</small>
+          </button>
+          <button class="dl-btn mp4-sd" onclick="handleDownloadClick('480')">
+            <span class="dl-btn-row">
+              <svg class="svg-icon" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="2" ry="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+              <span>480p SD</span>
+            </span>
+            <small id="t_q480">توفير البيانات</small>
+          </button>
+          <button class="dl-btn mp3" onclick="handleDownloadClick('mp3')">
+            <span class="dl-btn-row">
+              <svg class="svg-icon" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+              <span>MP3 Audio</span>
+            </span>
+            <small id="t_qmp3">صوت نقي كامل</small>
+          </button>
+          <button class="dl-btn ringtone" onclick="handleDownloadClick('ringtone')">
+            <span class="dl-btn-row">
+              <svg class="svg-icon" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+              <span id="t_qring">تحويل إلى نغمة رنين (أول 30 ثانية MP3)</span>
+            </span>
+            <small id="t_qringSub">ميزة حصرية • جاهزة للرنين</small>
+          </button>
+        </div>
+
+        <!-- Clip Cutter -->
+        <div class="clip-box">
+          <div class="clip-header">
+            <span>
+              <svg class="svg-icon" viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg>
+              <span id="t_clipTitle">قصّ وتحميل لقطة محددة</span>
+            </span>
+            <span>00:10 → 00:35</span>
+          </div>
+          <div class="clip-inputs">
+            <input type="text" id="clipStart" value="00:00" placeholder="00:00" />
+            <input type="text" id="clipEnd" value="00:25" placeholder="00:25" />
+            <button class="clip-btn" onclick="handleDownloadClick('clip')">
+              <span id="t_clipBtn">قص وتحميل</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Section 2: Search -->
+    <div id="searchSection" style="display:none;">
+      <div class="input-box">
+        <input type="text" id="queryInput" placeholder="ابحث عن أغنية، قرآن، فيديو، ملخص مباراة..." onkeydown="if(event.key==='Enter') searchVideos()" />
+        <button class="search-btn" onclick="searchVideos()">
+          <span id="t_searchBtn">بحث</span>
+        </button>
+      </div>
+      <div class="status" id="searchStatus"></div>
+      <div class="search-results" id="searchResultsList"></div>
+    </div>
+
+    <!-- Section 3: History -->
+    <div id="historySection" style="display:none;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+        <span style="font-size:12px; font-weight:800; color:#cbd5e1;" id="t_histHeader">آخر الملفات المحمّلة</span>
+        <button onclick="clearHistory()" style="background:none; border:none; color:#ef4444; font-size:11px; font-weight:800; cursor:pointer;" id="t_clearHist">مسح السجل</button>
+      </div>
+      <div class="history-list" id="historyList"></div>
+    </div>
+  </div>
+
+  <!-- Ad Modal -->
+  <div class="ad-modal" id="adModal">
+    <div class="ad-box">
+      <div class="step-badge" id="adStepBadge">1 / 1</div>
+      <h3 style="margin:6px 0; font-size:17px;" id="adModalTitle">شاهد الإعلان لفتح التحميل</h3>
+      <p style="font-size:12px; color:#cbd5e1; margin:0;" id="adModalDesc"></p>
+      <div class="timer-num" id="adTimer">5</div>
+      <button class="claim-btn" id="adClaimBtn" disabled style="background:#475569; color:#94a3b8;">...</button>
+    </div>
+  </div>
+
+  <script>
+    const ADSTERRA_DIRECT_LINK = "https://asiafilm.org/4/2e73134825853d3588e816a5a3ddcd37";
+
+    const I18N = {
+      ar: { dir: "rtl", enter: "الدخول إلى التطبيق", modeLink: "وضع الرابط", modeShare: "مشاركة مباشرة", tabLink: "رابط / مشاركة", tabSearch: "بحث يوتيوب", tabHist: "السجل", free: "محاولات مجانية:", ruleShare: "مشاركة: 2 إعلانات = +2 مجاناً", ruleLink: "رابط / بحث: 1 إعلان = +1 مجاناً", urlPh: "الصق رابط الفيديو أو شاركه من تطبيق آخر...", paste: "لصق", fetch: "جلب", saveThumb: "حفظ الصورة", chooseQ: "اختر الجودة للتحميل الفوري:", q1080: "أعلى وضوح", q720: "جودة متوازنة", q480: "توفير البيانات", qmp3: "صوت نقي كامل", qring: "نغمة رنين (أول 30 ثانية MP3)", qringSub: "ميزة حصرية • جاهزة للرنين", clipTitle: "قصّ وتحميل لقطة محددة", clipBtn: "قص وتحميل", queryPh: "ابحث عن فيديو أو أغنية...", searchBtn: "بحث", histHeader: "آخر الملفات المحمّلة", clearHist: "مسح السجل", reload: "إعادة" },
+      en: { dir: "ltr", enter: "Enter App", modeLink: "Link Mode", modeShare: "Direct Share", tabLink: "Link / Share", tabSearch: "Search", tabHist: "History", free: "Free Downloads:", ruleShare: "Share: 2 Ads = +2 Free", ruleLink: "Link/Search: 1 Ad = +1 Free", urlPh: "Paste video link or share from another app...", paste: "Paste", fetch: "Fetch", saveThumb: "Save Cover", chooseQ: "Select format to download:", q1080: "Ultra Clarity", q720: "Balanced HD", q480: "Data Saver", qmp3: "Full Audio", qring: "Ringtone Maker (First 30s MP3)", qringSub: "Exclusive • Ready to set", clipTitle: "Smart Video Clip Cutter", clipBtn: "Cut & Save", queryPh: "Search videos, music, sports...", searchBtn: "Search", histHeader: "Recent Downloads", clearHist: "Clear", reload: "Reload" },
+      fr: { dir: "ltr", enter: "Entrer", modeLink: "Mode Lien", modeShare: "Partage Direct", tabLink: "Lien / Partage", tabSearch: "Recherche", tabHist: "Historique", free: "Essais gratuits :", ruleShare: "Partage : 2 Pubs = +2 Gratuits", ruleLink: "Lien : 1 Pub = +1 Gratuit", urlPh: "Collez le lien vidéo ou partagez...", paste: "Coller", fetch: "Analyser", saveThumb: "Image", chooseQ: "Choisissez la qualité :", q1080: "Haute définition", q720: "Équilibré", q480: "Économie data", qmp3: "Audio complet", qring: "Sonnerie (30 premières sec MP3)", qringSub: "Exclusif • Prêt à l'emploi", clipTitle: "Découper un extrait vidéo", clipBtn: "Couper", queryPh: "Rechercher une vidéo...", searchBtn: "Chercher", histHeader: "Téléchargements récents", clearHist: "Effacer", reload: "Recharger" },
+      es: { dir: "ltr", enter: "Entrar", modeLink: "Modo Enlace", modeShare: "Compartido", tabLink: "Enlace", tabSearch: "Buscar", tabHist: "Historial", free: "Descargas gratis:", ruleShare: "Compartir: 2 Anuncios = +2 Gratis", ruleLink: "Enlace: 1 Anuncio = +1 Gratis", urlPh: "Pega el enlace del video...", paste: "Pegar", fetch: "Obtener", saveThumb: "Portada", chooseQ: "Elige calidad:", q1080: "Máxima calidad", q720: "Equilibrado", q480: "Ahorro datos", qmp3: "Audio completo", qring: "Tono de llamada (30s MP3)", qringSub: "Exclusivo", clipTitle: "Recortar fragmento", clipBtn: "Recortar", queryPh: "Buscar videos...", searchBtn: "Buscar", histHeader: "Descargas recientes", clearHist: "Borrar", reload: "Repetir" },
+      pt: { dir: "ltr", enter: "Entrar", modeLink: "Modo Link", modeShare: "Compartilhado", tabLink: "Link", tabSearch: "Buscar", tabHist: "Histórico", free: "Grátis restantes:", ruleShare: "Compartilhar: 2 Anúncios = +2 Grátis", ruleLink: "Link: 1 Anúncio = +1 Grátis", urlPh: "Cole o link do vídeo...", paste: "Colar", fetch: "Buscar", saveThumb: "Capa", chooseQ: "Escolha a qualidade:", q1080: "Alta definição", q720: "Equilibrado", q480: "Economia", qmp3: "Áudio completo", qring: "Toque de celular (30s MP3)", qringSub: "Exclusivo", clipTitle: "Cortar trecho do vídeo", clipBtn: "Cortar", queryPh: "Pesquisar vídeos...", searchBtn: "Buscar", histHeader: "Downloads recentes", clearHist: "Limpar", reload: "Baixar" },
+      zh: { dir: "ltr", enter: "进入应用", modeLink: "链接模式", modeShare: "直接分享", tabLink: "链接/分享", tabSearch: "搜索", tabHist: "历史记录", free: "免费次数:", ruleShare: "分享: 2广告 = +2免费", ruleLink: "链接: 1广告 = +1免费", urlPh: "粘贴视频链接...", paste: "粘贴", fetch: "获取", saveThumb: "保存封面", chooseQ: "选择下载画质:", q1080: "超清画质", q720: "高清均衡", q480: "省流模式", qmp3: "完整音频", qring: "手机铃声 (前30秒 MP3)", qringSub: "独家功能", clipTitle: "视频片段裁剪", clipBtn: "裁剪下载", queryPh: "搜索视频或音乐...", searchBtn: "搜索", histHeader: "最近下载", clearHist: "清空", reload: "重新下载" },
+      ko: { dir: "ltr", enter: "앱 시작", modeLink: "링크 모드", modeShare: "직접 공유", tabLink: "링크/공유", tabSearch: "검색", tabHist: "기록", free: "무료 횟수:", ruleShare: "공유: 광고 2개 = +2 무료", ruleLink: "링크: 광고 1개 = +1 무료", urlPh: "동영상 링크 붙여넣기...", paste: "붙여넣기", fetch: "가져오기", saveThumb: "썸네일 저장", chooseQ: "화질 선택:", q1080: "최고 화질", q720: "균형 화질", q480: "데이터 절약", qmp3: "전체 오디오", qring: "벨소리 만들기 (처음 30초 MP3)", qringSub: "독점 기능", clipTitle: "동영상 구간 자르기", clipBtn: "자르기", queryPh: "동영상 검색...", searchBtn: "검색", histHeader: "최근 다운로드", clearHist: "지우기", reload: "다시" },
+      ja: { dir: "ltr", enter: "アプリを開く", modeLink: "リンクモード", modeShare: "直接共有", tabLink: "リンク/共有", tabSearch: "検索", tabHist: "履歴", free: "無料回数:", ruleShare: "共有: 広告2回 = +2回無料", ruleLink: "リンク: 広告1回 = +1回無料", urlPh: "動画リンクを貼り付け...", paste: "貼付", fetch: "取得", saveThumb: "画像保存", chooseQ: "画質を選択:", q1080: "最高画質", q720: "標準HD", q480: "データ節約", qmp3: "フル音声", qring: "着信音作成 (最初の30秒 MP3)", qringSub: "独自機能", clipTitle: "動画クリップ切り抜き", clipBtn: "切り抜き", queryPh: "動画を検索...", searchBtn: "検索", histHeader: "ダウンロード履歴", clearHist: "削除", reload: "再取得" },
+      ru: { dir: "ltr", enter: "Войти", modeLink: "По ссылке", modeShare: "Поделиться", tabLink: "Ссылка", tabSearch: "Поиск", tabHist: "История", free: "Бесплатно:", ruleShare: "Поделиться: 2 рекл. = +2 бесп.", ruleLink: "Ссылка: 1 рекл. = +1 бесп.", urlPh: "Вставьте ссылку на видео...", paste: "Вставить", fetch: "Найти", saveThumb: "Обложка", chooseQ: "Выберите качество:", q1080: "Макс. качество", q720: "Баланс HD", q480: "Экономия", qmp3: "Полное аудио", qring: "Рингтон (первые 30 сек MP3)", qringSub: "Эксклюзив", clipTitle: "Обрезать фрагмент видео", clipBtn: "Обрезать", queryPh: "Поиск видео...", searchBtn: "Поиск", histHeader: "Недавние загрузки", clearHist: "Очистить", reload: "Повтор" },
+      de: { dir: "ltr", enter: "Starten", modeLink: "Link-Modus", modeShare: "Direkt geteilt", tabLink: "Link / Teilen", tabSearch: "Suche", tabHist: "Verlauf", free: "Gratis-Downloads:", ruleShare: "Teilen: 2 Ads = +2 Gratis", ruleLink: "Link: 1 Ad = +1 Gratis", urlPh: "Videolink einfügen...", paste: "Einfügen", fetch: "Laden", saveThumb: "Cover", chooseQ: "Qualität wählen:", q1080: "Beste Qualität", q720: "Ausgewogen", q480: "Datensparer", qmp3: "Komplettes Audio", qring: "Klingelton (Erste 30s MP3)", qringSub: "Exklusiv", clipTitle: "Videoclip zuschneiden", clipBtn: "Schneiden", queryPh: "Videos suchen...", searchBtn: "Suchen", histHeader: "Letzte Downloads", clearHist: "Löschen", reload: "Neu" },
+      it: { dir: "ltr", enter: "Entra", modeLink: "Modalità Link", modeShare: "Condiviso", tabLink: "Link", tabSearch: "Cerca", tabHist: "Cronologia", free: "Gratis:", ruleShare: "Condividi: 2 Pub = +2 Gratis", ruleLink: "Link: 1 Pub = +1 Gratis", urlPh: "Incolla link video...", paste: "Incolla", fetch: "Ottieni", saveThumb: "Copertina", chooseQ: "Scegli qualità:", q1080: "Massima qualità", q720: "Bilanciato", q480: "Risparmio dati", qmp3: "Audio completo", qring: "Suoneria (Primi 30s MP3)", qringSub: "Esclusivo", clipTitle: "Taglia clip video", clipBtn: "Taglia", queryPh: "Cerca video...", searchBtn: "Cerca", histHeader: "Download recenti", clearHist: "Cancella", reload: "Ricarica" },
+      tr: { dir: "ltr", enter: "Uygulamaya Gir", modeLink: "Bağlantı Modu", modeShare: "Doğrudan Paylaşım", tabLink: "Bağlantı", tabSearch: "Ara", tabHist: "Geçmiş", free: "Ücretsiz Hak:", ruleShare: "Paylaş: 2 Reklam = +2 Ücretsiz", ruleLink: "Bağlantı: 1 Reklam = +1 Ücretsiz", urlPh: "Video bağlantısını yapıştır...", paste: "Yapıştır", fetch: "Getir", saveThumb: "Kapak", chooseQ: "Kalite seçin:", q1080: "En yüksek", q720: "Dengeli HD", q480: "Veri tasarrufu", qmp3: "Tam ses", qring: "Zil Sesi Yapıcı (İlk 30sn MP3)", qringSub: "Özel özellik", clipTitle: "Video Kesiti İndir", clipBtn: "Kes ve İndir", queryPh: "Video ara...", searchBtn: "Ara", histHeader: "Son İndirilenler", clearHist: "Temizle", reload: "Tekrar" },
+      hi: { dir: "ltr", enter: "ऐप खोलें", modeLink: "लिंक मोड", modeShare: "शेयर मोड", tabLink: "लिंक / शेयर", tabSearch: "खोजें", tabHist: "इतिहास", free: "मुफ़्त डाउनलोड:", ruleShare: "शेयर: 2 विज्ञापन = +2 मुफ़्त", ruleLink: "लिंक: 1 विज्ञापन = +1 मुफ़्त", urlPh: "वीडियो लिंक पेस्ट करें...", paste: "पेस्ट", fetch: "लाएं", saveThumb: "कवर सेव", chooseQ: "क्वालिटी चुनें:", q1080: "फुल HD", q720: "संतुलित HD", q480: "डेटा सेवर", qmp3: "पूरा ऑडियो", qring: "रिंगटोन मेकर (पहले 30 सेकंड MP3)", qringSub: "विशेष फ़ीचर", clipTitle: "वीडियो क्लिप काटें", clipBtn: "काटें", queryPh: "वीडियो खोजें...", searchBtn: "खोजें", histHeader: "हाल के डाउनलोड", clearHist: "साफ़ करें", reload: "फिर से" },
+      id: { dir: "ltr", enter: "Masuk Aplikasi", modeLink: "Mode Tautan", modeShare: "Berbagi Langsung", tabLink: "Tautan", tabSearch: "Cari", tabHist: "Riwayat", free: "Gratis Tersisa:", ruleShare: "Bagikan: 2 Iklan = +2 Gratis", ruleLink: "Tautan: 1 Iklan = +1 Gratis", urlPh: "Tempel tautan video...", paste: "Tempel", fetch: "Ambil", saveThumb: "Sampul", chooseQ: "Pilih kualitas:", q1080: "Kualitas terbaik", q720: "Seimbang", q480: "Hemat data", qmp3: "Audio penuh", qring: "Nada Dering (30 detik pertama MP3)", qringSub: "Fitur eksklusif", clipTitle: "Potong Klip Video", clipBtn: "Potong", queryPh: "Cari video...", searchBtn: "Cari", histHeader: "Unduhan Terakhir", clearHist: "Hapus", reload: "Ulang" },
+      ur: { dir: "rtl", enter: "ایپ میں داخل ہوں", modeLink: "لنک موڈ", modeShare: "براہ راست شیئر", tabLink: "لنک / شیئر", tabSearch: "تلاش", tabHist: "ہسٹری", free: "مفت ڈاؤن لوڈز:", ruleShare: "شیئر: 2 اشتہارات = +2 مفت", ruleLink: "لنک: 1 اشتہار = +1 مفت", urlPh: "ویڈیو لنک پیسٹ کریں...", paste: "پیسٹ", fetch: "حاصل کریں", saveThumb: "تصویر محفوظ", chooseQ: "کوالٹی منتخب کریں:", q1080: "بہترین کوالٹی", q720: "متوازن HD", q480: "ڈیٹا بچت", qmp3: "مکمل آڈیو", qring: "رنگ ٹون بنائیں (پہلے 30 سیکنڈ MP3)", qringSub: "خصوصی فیچر", clipTitle: "ویڈیو کلپ کاٹیں", clipBtn: "کاٹیں", queryPh: "ویڈیو تلاش کریں...", searchBtn: "تلاش", histHeader: "حالیہ ڈاؤن لوڈز", clearHist: "صاف کریں", reload: "دوبارہ" }
+    };
+
+    let currentLang = localStorage.getItem("vd_lang") || "ar";
+    let currentUrl = "";
+    let currentMeta = { title: "", thumbnail: "" };
+    let isSharedSource = false;
+    let freeDownloads = parseInt(localStorage.getItem("vd_free_dl") || "0", 10);
+    let downloadHistory = JSON.parse(localStorage.getItem("vd_history") || "[]");
+
+    function changeLanguage(lang) {
+      currentLang = I18N[lang] ? lang : "ar";
+      localStorage.setItem("vd_lang", currentLang);
+      document.getElementById("langSelect").value = currentLang;
+      const t = I18N[currentLang];
+      document.getElementById("htmlRoot").dir = t.dir;
+      document.getElementById("htmlRoot").lang = currentLang;
+
+      document.getElementById("t_enterBtn").innerText = t.enter;
+      document.getElementById("t_modeLink").innerText = isSharedSource ? t.modeShare : t.modeLink;
+      document.getElementById("t_tabLink").innerText = t.tabLink;
+      document.getElementById("t_tabSearch").innerText = t.tabSearch;
+      document.getElementById("t_tabHist").innerText = t.tabHist;
+      document.getElementById("t_freeLabel").innerText = t.free;
+      document.getElementById("t_ruleShare").innerText = t.ruleShare;
+      document.getElementById("t_ruleLink").innerText = t.ruleLink;
+      document.getElementById("urlInput").placeholder = t.urlPh;
+      document.getElementById("t_pasteBtn").innerText = t.paste;
+      document.getElementById("t_fetchBtn").innerText = t.fetch;
+      document.getElementById("t_saveThumb").innerText = t.saveThumb;
+      document.getElementById("t_chooseQuality").innerText = t.chooseQ;
+      document.getElementById("t_q1080").innerText = t.q1080;
+      document.getElementById("t_q720").innerText = t.q720;
+      document.getElementById("t_q480").innerText = t.q480;
+      document.getElementById("t_qmp3").innerText = t.qmp3;
+      document.getElementById("t_qring").innerText = t.qring;
+      document.getElementById("t_qringSub").innerText = t.qringSub;
+      document.getElementById("t_clipTitle").innerText = t.clipTitle;
+      document.getElementById("t_clipBtn").innerText = t.clipBtn;
+      document.getElementById("queryInput").placeholder = t.queryPh;
+      document.getElementById("t_searchBtn").innerText = t.searchBtn;
+      document.getElementById("t_histHeader").innerText = t.histHeader;
+      document.getElementById("t_clearHist").innerText = t.clearHist;
+    }
+
+    function enterApp() {
+      const sp = document.getElementById("splashScreen");
+      sp.style.opacity = "0";
+      setTimeout(() => { sp.style.display = "none"; }, 350);
+    }
+
+    function switchTab(tab) {
+      document.getElementById("mainSection").style.display = tab === "main" ? "block" : "none";
+      document.getElementById("searchSection").style.display = tab === "search" ? "block" : "none";
+      document.getElementById("historySection").style.display = tab === "history" ? "block" : "none";
+      document.getElementById("tabMainBtn").classList.toggle("active", tab === "main");
+      document.getElementById("tabSearchBtn").classList.toggle("active", tab === "search");
+      document.getElementById("tabHistBtn").classList.toggle("active", tab === "history");
+      if (tab === "history") renderHistory();
+    }
+
+    function updateQuotaUI() {
+      document.getElementById("freeCount").innerText = freeDownloads;
+      document.getElementById("histCount").innerText = downloadHistory.length;
+      localStorage.setItem("vd_free_dl", freeDownloads);
+    }
+
+    function setManualMode() {
+      isSharedSource = false;
+      document.getElementById("t_modeLink").innerText = I18N[currentLang].modeLink;
+    }
+
+    async function pasteFromClipboard() {
+      try {
+        const text = await navigator.clipboard.readText();
+        if (text) {
+          document.getElementById("urlInput").value = text;
+          setManualMode();
+          fetchInfo(false);
+        }
+      } catch (e) {}
+    }
+
+    window.addEventListener("DOMContentLoaded", () => {
+      changeLanguage(currentLang);
+      updateQuotaUI();
+      const params = new URLSearchParams(window.location.search);
+      const sharedText = params.get("url") || params.get("text") || params.get("title") || "";
+      const matchUrl = sharedText.match(/https?:\/\/[^\s]+/);
+      if (matchUrl) {
+        enterApp();
+        isSharedSource = true;
+        document.getElementById("t_modeLink").innerText = I18N[currentLang].modeShare;
+        document.getElementById("urlInput").value = matchUrl[0];
+        fetchInfo(true);
+      }
+    });
+
+    async function searchVideos() {
+      const q = document.getElementById("queryInput").value.trim();
+      if (!q) return;
+      const st = document.getElementById("searchStatus");
+      const list = document.getElementById("searchResultsList");
+      st.innerText = "...";
+      list.innerHTML = "";
+      try {
+        const res = await fetch("/search", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({query: q})
+        });
+        const data = await res.json();
+        if (data.error) {
+          st.innerText = data.error;
+          return;
+        }
+        st.innerText = "";
+        if (!data.results || !data.results.length) {
+          st.innerText = "0 results";
+          return;
+        }
+        list.innerHTML = data.results.map(item => `
+          <div class="sr-item" onclick="selectSearchResult('${item.url}')">
+            <img src="${item.thumbnail || ''}" />
+            <div class="sr-info">
+              <div class="sr-title">${item.title}</div>
+              <div class="sr-meta"><span>${item.duration}</span> • <span>${item.uploader || ''}</span></div>
+            </div>
+          </div>
+        `).join("");
+      } catch (e) {
+        st.innerText = "Server connection error";
+      }
+    }
+
+    function selectSearchResult(url) {
+      switchTab("main");
+      document.getElementById("urlInput").value = url;
+      setManualMode();
+      fetchInfo(false);
+    }
+
+    async function fetchInfo(fromShare) {
+      const url = document.getElementById("urlInput").value.trim();
+      if (!url) return;
+      currentUrl = url;
+      isSharedSource = !!fromShare;
+      document.getElementById("t_modeLink").innerText = isSharedSource ? I18N[currentLang].modeShare : I18N[currentLang].modeLink;
+
+      const st = document.getElementById("statusText");
+      const card = document.getElementById("resultCard");
+      card.style.display = "none";
+      st.innerText = "...";
+      try {
+        const res = await fetch("/info", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({url})
+        });
+        const data = await res.json();
+        if (data.error) { st.innerText = data.error; return; }
+        st.innerText = "";
+        currentMeta = { title: data.title || "Video", thumbnail: data.thumbnail || "" };
+        document.getElementById("thumbImg").src = currentMeta.thumbnail;
+        document.getElementById("videoTitle").innerText = currentMeta.title;
+        document.getElementById("durationTag").innerText = data.duration || "Video";
+        document.getElementById("channelName").innerText = data.uploader || "";
+        card.style.display = "block";
+      } catch (e) {
+        st.innerText = "Server error";
+      }
+    }
+
+    function downloadThumbnail() {
+      if (!currentMeta.thumbnail) return;
+      window.open(currentMeta.thumbnail, "_blank");
+    }
+
+    function handleDownloadClick(quality) {
+      if (freeDownloads > 0) {
+        freeDownloads--;
+        updateQuotaUI();
+        executeDownload(quality, `OK (${freeDownloads})`);
+      } else {
+        const totalAds = isSharedSource ? 2 : 1;
+        const bonusFree = isSharedSource ? 2 : 1;
+        runAdSequence(1, totalAds, bonusFree, quality);
+      }
+    }
+
+    function runAdSequence(step, totalAds, bonusFree, quality) {
+      if (ADSTERRA_DIRECT_LINK) {
+        window.open(ADSTERRA_DIRECT_LINK, "_blank");
+      }
+
+      const modal = document.getElementById("adModal");
+      const badge = document.getElementById("adStepBadge");
+      const title = document.getElementById("adModalTitle");
+      const desc = document.getElementById("adModalDesc");
+      const timerEl = document.getElementById("adTimer");
+      const claimBtn = document.getElementById("adClaimBtn");
+
+      badge.innerText = `${step} / ${totalAds}`;
+      title.innerText = `Ad ${step}/${totalAds} → +${bonusFree} Free`;
+      desc.innerText = "";
+
+      modal.style.display = "flex";
+      let sec = 5;
+      timerEl.innerText = sec;
+      claimBtn.disabled = true;
+      claimBtn.style.background = "#475569";
+      claimBtn.style.color = "#94a3b8";
+      claimBtn.innerText = `${sec}s...`;
+
+      const iv = setInterval(() => {
+        sec--;
+        timerEl.innerText = sec;
+        claimBtn.innerText = `${sec}s...`;
+        if (sec <= 0) {
+          clearInterval(iv);
+          timerEl.innerText = "✓";
+          claimBtn.disabled = false;
+          if (step < totalAds) {
+            claimBtn.style.background = "#facc15";
+            claimBtn.style.color = "#0f172a";
+            claimBtn.innerText = `Next (${step + 1}/${totalAds})`;
+            claimBtn.onclick = () => runAdSequence(step + 1, totalAds, bonusFree, quality);
+          } else {
+            claimBtn.style.background = "#22c55e";
+            claimBtn.style.color = "#052e16";
+            claimBtn.innerText = `Download + ${bonusFree} Free`;
+            claimBtn.onclick = () => {
+              modal.style.display = "none";
+              freeDownloads += bonusFree;
+              updateQuotaUI();
+              executeDownload(quality, `+${bonusFree} Free`);
+            };
+          }
+        }
+      }, 1000);
+    }
+
+    function executeDownload(quality, msg) {
+      const st = document.getElementById("statusText");
+      st.innerText = "Downloading...";
+      saveToHistory(currentUrl, currentMeta.title, currentMeta.thumbnail, quality);
+      const start = encodeURIComponent(document.getElementById("clipStart").value || "00:00");
+      const end = encodeURIComponent(document.getElementById("clipEnd").value || "00:25");
+      window.location.href = `/download?url=${encodeURIComponent(currentUrl)}&q=${quality}&start=${start}&end=${end}`;
+      setTimeout(() => { st.innerText = msg; }, 3000);
+    }
+
+    function saveToHistory(url, title, thumbnail, quality) {
+      downloadHistory.unshift({
+        url, title, thumbnail, quality,
+        date: new Date().toLocaleDateString()
+      });
+      if (downloadHistory.length > 30) downloadHistory.pop();
+      localStorage.setItem("vd_history", JSON.stringify(downloadHistory));
+      updateQuotaUI();
+    }
+
+    function renderHistory() {
+      const list = document.getElementById("historyList");
+      const t = I18N[currentLang];
+      if (!downloadHistory.length) {
+        list.innerHTML = "<p style='text-align:center; color:#64748b; font-size:12px;'>—</p>";
+        return;
+      }
+      list.innerHTML = downloadHistory.map((item, idx) => `
+        <div class="hist-item">
+          <img src="${item.thumbnail || ''}" />
+          <div class="hist-info">
+            <div class="hist-title">${item.title}</div>
+            <div class="hist-sub">${item.quality.toUpperCase()} • ${item.date}</div>
+          </div>
+          <button class="hist-rebtn" onclick="reloadFromHistory(${idx})">${t.reload}</button>
+        </div>
+      `).join("");
+    }
+
+    function reloadFromHistory(idx) {
+      const item = downloadHistory[idx];
+      if (!item) return;
+      switchTab("main");
+      document.getElementById("urlInput").value = item.url;
+      setManualMode();
+      fetchInfo(false);
+    }
+
+    function clearHistory() {
+      downloadHistory = [];
+      localStorage.setItem("vd_history", "[]");
+      updateQuotaUI();
+      renderHistory();
+    }
+  </script>
+</body>
+</html>
+"""
+
+def format_duration(seconds):
+    if not seconds:
+        return "Video"
+    m, s = divmod(int(seconds), 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+@app.route("/")
+def index():
+    return render_template_string(HTML_UI)
+
+@app.route("/icon.svg")
+def app_icon():
+    return Response(LOGO_SVG, mimetype="image/svg+xml")
+
+@app.route("/manifest.json")
+def manifest():
+    return jsonify({
+        "name": "Video Download",
+        "short_name": "VD",
+        "start_url": "/",
+        "display": "standalone",
+        "background_color": "#060912",
+        "theme_color": "#ef4444",
+        "icons": [
+            {"src": "/icon.svg", "sizes": "512x512", "type": "image/svg+xml", "purpose": "any maskable"}
+        ],
+        "share_target": {
+            "action": "/",
+            "method": "GET",
+            "params": {"title": "title", "text": "text", "url": "url"}
+        }
+    })
+
+@app.route("/search", methods=["POST"])
+def search():
+    query = request.json.get("query", "").strip()
+    if not query:
+        return jsonify({"results": []})
+    try:
+        ydl_opts = {
+            "quiet": True,
+            "extract_flat": "in_playlist",
+            "skip_download": True,
+            "no_warnings": True,
+            "ignoreerrors": True
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info_dict = ydl.extract_info(f"ytsearch10:{query}", download=False)
+            results = []
+            for entry in (info_dict.get("entries") or []):
+                if not entry or not entry.get("id"):
+                    continue
+                vid_id = entry.get("id")
+                results.append({
+                    "title": entry.get("title") or "Video",
+                    "url": f"https://www.youtube.com/watch?v={vid_id}",
+                    "thumbnail": f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg",
+                    "uploader": entry.get("uploader") or entry.get("channel") or "YouTube",
+                    "duration": format_duration(entry.get("duration"))
+                })
+                if len(results) >= 8:
+                    break
+            return jsonify({"results": results})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 400
+
+@app.route("/info", methods=["POST"])
+def info():
+    url = request.json.get("url", "")
+    try:
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
+            data = ydl.extract_info(url, download=False)
+            return jsonify({
+                "title": data.get("title"),
+                "thumbnail": data.get("thumbnail"),
+                "uploader": data.get("uploader"),
+                "duration": format_duration(data.get("duration"))
+            })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 400
+
+@app.route("/download")
+def download():
+    url = request.args.get("url", "")
+    q = request.args.get("q", "720")
+    start_t = request.args.get("start", "00:00")
+    end_t = request.args.get("end", "00:25")
+    uid = str(uuid.uuid4())[:8]
+    out_tmpl = os.path.join(DOWNLOAD_DIR, f"{uid}_%(title).35s.%(ext)s")
+
+    if q == "mp3":
+        opts = {"format": "bestaudio/best", "outtmpl": out_tmpl, "quiet": True}
+    elif q == "ringtone":
+        opts = {
+            "format": "bestaudio/best",
+            "outtmpl": out_tmpl,
+            "quiet": True,
+            "download_ranges": yt_dlp.utils.download_range_func(None, [(0, 30)]),
+            "force_keyframes_at_cuts": True
+        }
+    elif q == "clip":
+        def to_sec(t):
+            parts = [int(p) for p in t.split(":") if p.isdigit()]
+            if len(parts) == 2:
+                return parts[0] * 60 + parts[1]
+            if len(parts) == 3:
+                return parts[0] * 3600 + parts[1] * 60 + parts[2]
+            return 0
+        s_sec = to_sec(start_t)
+        e_sec = max(s_sec + 3, to_sec(end_t))
+        opts = {
+            "format": "best[height<=720][ext=mp4]/best[ext=mp4]/best",
+            "outtmpl": out_tmpl,
+            "quiet": True,
+            "download_ranges": yt_dlp.utils.download_range_func(None, [(s_sec, e_sec)]),
+            "force_keyframes_at_cuts": True
+        }
+    elif q == "480":
+        opts = {"format": "best[height<=480][ext=mp4]/best[ext=mp4]/best", "outtmpl": out_tmpl, "quiet": True}
+    elif q == "1080":
+        opts = {"format": "best[height<=1080][ext=mp4]/best[ext=mp4]/best", "outtmpl": out_tmpl, "quiet": True}
+    else:
+        opts = {"format": "best[height<=720][ext=mp4]/best[ext=mp4]/best", "outtmpl": out_tmpl, "quiet": True}
+
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info_dict = ydl.extract_info(url, download=True)
+        filename = ydl.prepare_filename(info_dict)
+        return send_file(filename, as_attachment=True)
+
+if __name__ == "__main__":
+    print("🚀 Video Download Pro (ALFY STUDIO) شغال على: http://127.0.0.1:5000")
+    app.run(host="0.0.0.0", port=5000)
